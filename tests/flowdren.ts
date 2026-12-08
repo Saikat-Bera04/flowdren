@@ -1,954 +1,409 @@
-import * as anchor from "@coral-xyz/anchor";
-import { Program, BN } from "@coral-xyz/anchor";
+/**
+ * Treasury, streams, approvers and one-time payouts (the original Flowdren
+ * suite, ported to LiteSVM so time is deterministic), plus regression tests
+ * for every blocker listed in READINESS.md.
+ */
 import { expect } from "chai";
 import {
+  BN,
+  Env,
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  SYSVAR_RENT_PUBKEY,
   TOKEN_PROGRAM_ID,
-  createMint,
-  createAssociatedTokenAccount,
-  mintTo,
-  getAccount,
-} from "@solana/spl-token";
+  USDC,
+  flowdren,
+  payoutPda,
+  streamPda,
+  vaultPda,
+  vaultUsdcPda,
+} from "./helpers";
 
-import { Flowdren } from "../target/types/flowdren";
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/** Returns the current on-chain block time (avoids local-clock drift issues). */
-async function chainTime(
-  connection: anchor.web3.Connection
-): Promise<number> {
-  const slot = await connection.getSlot();
-  const blockTime = await connection.getBlockTime(slot);
-  if (blockTime === null)
-    throw new Error(`could not fetch block time for slot ${slot}`);
-  return blockTime;
+function setup(env: Env) {
+  const mintAuth = env.newWallet();
+  const usdc = env.createMint(mintAuth);
+  const fund = (w: Keypair, amount = USDC(10_000)) => {
+    const ata = env.createAta(env.payer, usdc, w.publicKey);
+    if (amount.gtn(0)) env.mintTo(mintAuth, usdc, ata, amount);
+    return ata;
+  };
+  return { usdc, fund };
 }
 
-/** Derive a PendingPayout PDA for the given vault + payout_id. */
-function pendingPayoutPda(
-  vault: anchor.web3.PublicKey,
-  payoutId: BN,
-  programId: anchor.web3.PublicKey
-): anchor.web3.PublicKey {
-  const idBytes = Buffer.alloc(8);
-  idBytes.writeBigUInt64LE(BigInt(payoutId.toString()));
-  const [pda] = anchor.web3.PublicKey.findProgramAddressSync(
-    [Buffer.from("pending-payout"), vault.toBuffer(), idBytes],
-    programId
+async function initVault(env: Env, authority: Keypair, usdc: PublicKey) {
+  const vault = vaultPda(authority.publicKey);
+  const usdcAccount = vaultUsdcPda(vault);
+  env.send(
+    [
+      await flowdren.methods
+        .initializeVault()
+        .accountsStrict({
+          authority: authority.publicKey,
+          usdcMint: usdc,
+          vault,
+          usdcTokenAccount: usdcAccount,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+          rent: SYSVAR_RENT_PUBKEY,
+        })
+        .instruction(),
+    ],
+    [authority]
   );
-  return pda;
+  const deposit = async (amount: BN, depositor = authority) =>
+    env.send(
+      [
+        await flowdren.methods
+          .deposit(amount)
+          .accountsStrict({
+            depositor: depositor.publicKey,
+            vault,
+            depositorUsdcTokenAccount: env.ata(usdc, depositor.publicKey),
+            usdcTokenAccount: usdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+          })
+          .instruction(),
+      ],
+      [depositor]
+    );
+  const admin = async (method: string, arg: any) =>
+    env.send(
+      [await (flowdren.methods as any)[method](arg).accountsStrict({ authority: authority.publicKey, vault }).instruction()],
+      [authority]
+    );
+  const createStream = async (recipient: PublicKey, rate: BN, start: number, end: number) =>
+    env.send(
+      [
+        await flowdren.methods
+          .createStream(rate, new BN(start), new BN(end))
+          .accountsStrict({
+            authority: authority.publicKey,
+            recipient,
+            vault,
+            stream: streamPda(vault, recipient),
+            usdcTokenAccount: usdcAccount,
+            systemProgram: SystemProgram.programId,
+          })
+          .instruction(),
+      ],
+      [authority]
+    );
+  const withdraw = async (recipient: Keypair) =>
+    env.send(
+      [
+        await flowdren.methods
+          .withdrawFromStream()
+          .accountsStrict({
+            recipient: recipient.publicKey,
+            stream: streamPda(vault, recipient.publicKey),
+            vault,
+            recipientUsdcTokenAccount: env.ata(usdc, recipient.publicKey),
+            usdcTokenAccount: usdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+          })
+          .instruction(),
+      ],
+      [recipient]
+    );
+  const pause = async (recipient: PublicKey, paused: boolean) =>
+    env.send(
+      [
+        await flowdren.methods
+          .pauseStream(paused)
+          .accountsStrict({ authority: authority.publicKey, stream: streamPda(vault, recipient), vault, recipient })
+          .instruction(),
+      ],
+      [authority]
+    );
+  const cancel = async (recipient: PublicKey) =>
+    env.send(
+      [
+        await flowdren.methods
+          .cancelStream()
+          .accountsStrict({
+            authority: authority.publicKey,
+            stream: streamPda(vault, recipient),
+            vault,
+            recipient,
+            recipientUsdcTokenAccount: env.ata(usdc, recipient),
+            usdcTokenAccount: usdcAccount,
+            tokenProgram: TOKEN_PROGRAM_ID,
+          })
+          .instruction(),
+      ],
+      [authority]
+    );
+  const payout = async (id: number, recipient: PublicKey, amount: BN, executeAfter = 0) =>
+    env.send(
+      [
+        await flowdren.methods
+          .createOneTimePayout(new BN(id), amount, new BN(executeAfter))
+          .accountsStrict({
+            authority: authority.publicKey,
+            recipient,
+            vault,
+            pendingPayout: payoutPda(vault, id),
+            usdcTokenAccount: usdcAccount,
+            recipientUsdcTokenAccount: env.ata(usdc, recipient),
+            tokenProgram: TOKEN_PROGRAM_ID,
+            systemProgram: SystemProgram.programId,
+          })
+          .instruction(),
+      ],
+      [authority]
+    );
+  const payoutAccounts = (id: number, recipient: PublicKey) => ({
+    vault,
+    pendingPayout: payoutPda(vault, id),
+    recipient,
+    recipientUsdcTokenAccount: env.ata(usdc, recipient),
+    usdcTokenAccount: usdcAccount,
+    tokenProgram: TOKEN_PROGRAM_ID,
+  });
+  const approve = async (approver: Keypair, id: number, recipient: PublicKey) =>
+    env.send(
+      [await flowdren.methods.approvePayout().accountsStrict({ approver: approver.publicKey, ...payoutAccounts(id, recipient) }).instruction()],
+      [approver]
+    );
+  const execute = async (executor: Keypair, id: number, recipient: PublicKey) =>
+    env.send(
+      [await flowdren.methods.executePendingPayout().accountsStrict({ approver: executor.publicKey, ...payoutAccounts(id, recipient) }).instruction()],
+      [executor]
+    );
+  const cancelPayout = async (id: number) =>
+    env.send(
+      [
+        await flowdren.methods
+          .cancelPendingPayout()
+          .accountsStrict({ authority: authority.publicKey, vault, pendingPayout: payoutPda(vault, id) })
+          .instruction(),
+      ],
+      [authority]
+    );
+  const state = () => env.fetch("vault", vault);
+  const balance = () => env.tokenBalance(usdcAccount);
+  return { vault, usdcAccount, deposit, admin, createStream, withdraw, pause, cancel, payout, approve, execute, cancelPayout, state, balance };
 }
 
-// ─── Test suite ───────────────────────────────────────────────────────────────
+const err = async (fn: () => Promise<unknown>) => {
+  try {
+    await fn();
+  } catch (e: any) {
+    return String(e.message);
+  }
+  return "";
+};
 
-describe("flowdren", () => {
-  const provider = anchor.AnchorProvider.env();
-  anchor.setProvider(provider);
-
-  const program = anchor.workspace.Flowdren as Program<Flowdren>;
-  const authority = provider.wallet as anchor.Wallet;
-
-  let usdcMint: anchor.web3.PublicKey;
-  let authorityUsdcTokenAccount: anchor.web3.PublicKey;
-  let vault: anchor.web3.PublicKey;
-  let vaultUsdcTokenAccount: anchor.web3.PublicKey;
-
-  // ── Shared setup ────────────────────────────────────────────────────────────
+describe("flowdren: treasury, streams and payouts", () => {
+  const env = new Env();
+  const { usdc, fund } = setup(env);
+  const authority = env.newWallet();
+  const recipient = env.newWallet();
+  let v: Awaited<ReturnType<typeof initVault>>;
 
   before(async () => {
-    usdcMint = await createMint(
-      provider.connection,
-      authority.payer,
-      authority.publicKey,
-      null,
-      6
-    );
-
-    authorityUsdcTokenAccount = await createAssociatedTokenAccount(
-      provider.connection,
-      authority.payer,
-      usdcMint,
-      authority.publicKey
-    );
-
-    await mintTo(
-      provider.connection,
-      authority.payer,
-      usdcMint,
-      authorityUsdcTokenAccount,
-      authority.publicKey,
-      2_000_000_000 // 2,000 USDC
-    );
-
-    [vault] = anchor.web3.PublicKey.findProgramAddressSync(
-      [Buffer.from("vault"), authority.publicKey.toBuffer()],
-      program.programId
-    );
-
-    [vaultUsdcTokenAccount] = anchor.web3.PublicKey.findProgramAddressSync(
-      [Buffer.from("vault-usdc"), vault.toBuffer()],
-      program.programId
-    );
+    fund(authority, USDC(2_000));
+    fund(recipient, new BN(0));
+    v = await initVault(env, authority, usdc);
   });
 
-  // ── Original stream tests ────────────────────────────────────────────────────
-
-  it("initializes a company vault", async () => {
-    await program.methods
-      .initializeVault()
-      .accounts({
-        authority: authority.publicKey,
-        usdcMint,
-        vault,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        tokenProgram: TOKEN_PROGRAM_ID,
-        systemProgram: anchor.web3.SystemProgram.programId,
-        rent: anchor.web3.SYSVAR_RENT_PUBKEY,
-      })
-      .rpc();
-
-    const account = await program.account.vault.fetch(vault);
-
-    expect(account.authority.toBase58()).to.equal(
-      authority.publicKey.toBase58()
-    );
-    expect(account.usdcMint.toBase58()).to.equal(usdcMint.toBase58());
-    expect(account.usdcTokenAccount.toBase58()).to.equal(
-      vaultUsdcTokenAccount.toBase58()
-    );
-    expect(account.totalDeposited.toNumber()).to.equal(0);
-    expect(account.totalAllocated.toNumber()).to.equal(0);
-    expect(account.totalWithdrawn.toNumber()).to.equal(0);
-    // New fields initialised to sensible defaults
-    expect(account.approverCount).to.equal(0);
-    expect(account.approvalThreshold).to.equal(0);
-    // payout_threshold defaults to u64::MAX → all payouts execute immediately
-    expect(account.payoutThreshold.toString()).to.equal(
-      "18446744073709551615"
-    );
-
-    const tokenAccount = await getAccount(
-      provider.connection,
-      vaultUsdcTokenAccount
-    );
-    expect(tokenAccount.owner.toBase58()).to.equal(vault.toBase58());
-    expect(tokenAccount.mint.toBase58()).to.equal(usdcMint.toBase58());
+  it("initializes a company vault", () => {
+    const s = v.state();
+    expect(s.authority.toBase58()).to.equal(authority.publicKey.toBase58());
+    expect(s.usdcMint.toBase58()).to.equal(usdc.toBase58());
+    expect(s.totalDeposited.toNumber()).to.equal(0);
   });
 
   it("deposits USDC into the vault token account", async () => {
-    const amount = new BN(500_000_000); // 500 USDC
-
-    await program.methods
-      .deposit(amount)
-      .accounts({
-        authority: authority.publicKey,
-        vault,
-        authorityUsdcTokenAccount,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        tokenProgram: TOKEN_PROGRAM_ID,
-      })
-      .rpc();
-
-    const vaultAccount = await program.account.vault.fetch(vault);
-    const vaultToken = await getAccount(
-      provider.connection,
-      vaultUsdcTokenAccount
-    );
-
-    expect(vaultAccount.totalDeposited.toNumber()).to.equal(amount.toNumber());
-    expect(vaultToken.amount).to.equal(BigInt(amount.toNumber()));
+    await v.deposit(USDC(1_000));
+    expect(v.balance()).to.equal(1_000_000_000n);
+    expect(v.state().totalDeposited.toString()).to.equal(USDC(1_000).toString());
   });
 
-  it("creates a stream with end timestamp", async () => {
-    const recipient = anchor.web3.Keypair.generate();
-    await createAssociatedTokenAccount(
-      provider.connection,
-      authority.payer,
-      usdcMint,
-      recipient.publicKey
-    );
+  describe("streams", () => {
+    const rate = new BN(1_000_000); // 1 USDC/s
+    let start: number;
 
-    const [stream] = anchor.web3.PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("stream"),
-        vault.toBuffer(),
-        recipient.publicKey.toBuffer(),
-      ],
-      program.programId
-    );
+    it("creates a bounded stream and reserves its full budget", async () => {
+      start = env.now() + 10;
+      await v.createStream(recipient.publicKey, rate, start, start + 100);
+      expect(v.state().reserved.toString()).to.equal(USDC(100).toString());
+    });
 
-    const now = await chainTime(provider.connection);
-    const startTimestamp = new BN(now + 10);
-    const endTimestamp = new BN(now + 20);
-    const ratePerSecond = new BN(1_000_000);
+    it("rejects withdrawal before the stream starts", async () => {
+      expect(await err(() => v.withdraw(recipient))).to.contain("StreamNotStarted");
+    });
 
-    await program.methods
-      .createStream(ratePerSecond, startTimestamp, endTimestamp)
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        vault,
-        stream,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        systemProgram: anchor.web3.SystemProgram.programId,
-      })
-      .rpc();
+    it("withdraws mid-stream", async () => {
+      env.setTime(start + 30);
+      await v.withdraw(recipient);
+      expect(env.tokenBalance(env.ata(usdc, recipient.publicKey))).to.equal(30_000_000n);
+      expect(v.state().reserved.toString()).to.equal(USDC(70).toString());
+    });
 
-    const streamAccount = await program.account.stream.fetch(stream);
-    expect(streamAccount.vault.toBase58()).to.equal(vault.toBase58());
-    expect(streamAccount.recipient.toBase58()).to.equal(
-      recipient.publicKey.toBase58()
-    );
-    expect(streamAccount.ratePerSecond.toNumber()).to.equal(
-      ratePerSecond.toNumber()
-    );
-    expect(streamAccount.startTimestamp.toNumber()).to.equal(
-      startTimestamp.toNumber()
-    );
-    expect(streamAccount.endTimestamp!.toNumber()).to.equal(
-      endTimestamp.toNumber()
-    );
-    expect(streamAccount.totalWithdrawn.toNumber()).to.equal(0);
-    expect(streamAccount.paused).to.equal(false);
+    it("pause freezes withdrawals; unpause restores them", async () => {
+      await v.pause(recipient.publicKey, true);
+      env.setTime(start + 40);
+      expect(await err(() => v.withdraw(recipient))).to.contain("StreamPaused");
+      await v.pause(recipient.publicKey, false);
+      await v.withdraw(recipient);
+      expect(env.tokenBalance(env.ata(usdc, recipient.publicKey))).to.equal(40_000_000n);
+    });
+
+    it("cancel pays vested-but-unwithdrawn funds and releases the rest (READINESS #3)", async () => {
+      env.setTime(start + 55);
+      await v.pause(recipient.publicKey, true); // even while paused, earned funds are owed
+      await v.cancel(recipient.publicKey);
+      expect(env.tokenBalance(env.ata(usdc, recipient.publicKey))).to.equal(55_000_000n);
+      expect(v.state().reserved.toNumber()).to.equal(0);
+      expect(env.exists(streamPda(v.vault, recipient.publicKey))).to.equal(false);
+    });
+
+    it("withdrawal after the end caps at the total", async () => {
+      const r2 = env.newWallet();
+      fund(r2, new BN(0));
+      const s = env.now() + 1;
+      await v.createStream(r2.publicKey, rate, s, s + 20);
+      env.setTime(s + 500);
+      await v.withdraw(r2);
+      expect(env.tokenBalance(env.ata(usdc, r2.publicKey))).to.equal(20_000_000n);
+      expect(await err(() => v.withdraw(r2))).to.contain("NothingToWithdraw");
+    });
+
+    it("cannot reserve more than the real unreserved balance (READINESS #1)", async () => {
+      // Pay out most of the treasury immediately, then try to over-reserve.
+      const bal = Number(v.balance()) / 1e6;
+      await v.payout(1, recipient.publicKey, USDC(bal - 40));
+      const r3 = env.newWallet();
+      const s = env.now() + 1;
+      expect(await err(() => v.createStream(r3.publicKey, new BN(1_000_000), s, s + 100))).to.contain("InsufficientBalance");
+    });
   });
-
-  it("withdraws from stream mid-stream", async () => {
-    const recipient = anchor.web3.Keypair.generate();
-    const recipientUsdcTokenAccount = await createAssociatedTokenAccount(
-      provider.connection,
-      authority.payer,
-      usdcMint,
-      recipient.publicKey
-    );
-
-    const [stream] = anchor.web3.PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("stream"),
-        vault.toBuffer(),
-        recipient.publicKey.toBuffer(),
-      ],
-      program.programId
-    );
-
-    const now = await chainTime(provider.connection);
-    const startTimestamp = new BN(now + 2);
-    const endTimestamp = new BN(now + 22);
-    const ratePerSecond = new BN(1_000_000);
-
-    await program.methods
-      .createStream(ratePerSecond, startTimestamp, endTimestamp)
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        vault,
-        stream,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        systemProgram: anchor.web3.SystemProgram.programId,
-      })
-      .rpc();
-
-    await sleep(6000);
-
-    await program.methods
-      .withdrawFromStream()
-      .accounts({
-        recipient: recipient.publicKey,
-        stream,
-        vault,
-        recipientUsdcTokenAccount,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        tokenProgram: TOKEN_PROGRAM_ID,
-      })
-      .signers([recipient])
-      .rpc();
-
-    const streamAccount = await program.account.stream.fetch(stream);
-    const recipientToken = await getAccount(
-      provider.connection,
-      recipientUsdcTokenAccount
-    );
-
-    expect(streamAccount.totalWithdrawn.toNumber()).to.be.greaterThan(0);
-    expect(Number(recipientToken.amount)).to.be.greaterThan(0);
-  });
-
-  it("withdraws after stream end caps at total", async () => {
-    const recipient = anchor.web3.Keypair.generate();
-    const recipientUsdcTokenAccount = await createAssociatedTokenAccount(
-      provider.connection,
-      authority.payer,
-      usdcMint,
-      recipient.publicKey
-    );
-
-    const [stream] = anchor.web3.PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("stream"),
-        vault.toBuffer(),
-        recipient.publicKey.toBuffer(),
-      ],
-      program.programId
-    );
-
-    const now = await chainTime(provider.connection);
-    const startTimestamp = new BN(now + 2);
-    const endTimestamp = new BN(now + 7);
-    const ratePerSecond = new BN(1_000_000);
-
-    await program.methods
-      .createStream(ratePerSecond, startTimestamp, endTimestamp)
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        vault,
-        stream,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        systemProgram: anchor.web3.SystemProgram.programId,
-      })
-      .rpc();
-
-    await sleep(10000);
-
-    await program.methods
-      .withdrawFromStream()
-      .accounts({
-        recipient: recipient.publicKey,
-        stream,
-        vault,
-        recipientUsdcTokenAccount,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        tokenProgram: TOKEN_PROGRAM_ID,
-      })
-      .signers([recipient])
-      .rpc();
-
-    const streamAccount = await program.account.stream.fetch(stream);
-    const totalStreamAmount = ratePerSecond.mul(
-      endTimestamp.sub(startTimestamp)
-    );
-
-    expect(streamAccount.totalWithdrawn.toNumber()).to.be.lte(
-      totalStreamAmount.toNumber()
-    );
-  });
-
-  it("cancels stream and refunds correctly", async () => {
-    const recipient = anchor.web3.Keypair.generate();
-    await createAssociatedTokenAccount(
-      provider.connection,
-      authority.payer,
-      usdcMint,
-      recipient.publicKey
-    );
-
-    const [stream] = anchor.web3.PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("stream"),
-        vault.toBuffer(),
-        recipient.publicKey.toBuffer(),
-      ],
-      program.programId
-    );
-
-    const now = await chainTime(provider.connection);
-    const startTimestamp = new BN(now + 2);
-    const endTimestamp = new BN(now + 22);
-    const ratePerSecond = new BN(1_000_000);
-
-    await program.methods
-      .createStream(ratePerSecond, startTimestamp, endTimestamp)
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        vault,
-        stream,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        systemProgram: anchor.web3.SystemProgram.programId,
-      })
-      .rpc();
-
-    await sleep(3000);
-
-    const vaultBefore = await program.account.vault.fetch(vault);
-
-    await program.methods
-      .cancelStream()
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        stream,
-        vault,
-      })
-      .rpc();
-
-    const vaultAfter = await program.account.vault.fetch(vault);
-
-    expect(vaultAfter.totalAllocated.toNumber()).to.be.lessThan(
-      vaultBefore.totalAllocated.toNumber()
-    );
-  });
-
-  it("pauses and unpauses a stream", async () => {
-    const recipient = anchor.web3.Keypair.generate();
-    await createAssociatedTokenAccount(
-      provider.connection,
-      authority.payer,
-      usdcMint,
-      recipient.publicKey
-    );
-
-    const [stream] = anchor.web3.PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("stream"),
-        vault.toBuffer(),
-        recipient.publicKey.toBuffer(),
-      ],
-      program.programId
-    );
-
-    const now = await chainTime(provider.connection);
-    const startTimestamp = new BN(now + 10);
-    const endTimestamp = new BN(now + 20);
-    const ratePerSecond = new BN(1_000_000);
-
-    await program.methods
-      .createStream(ratePerSecond, startTimestamp, endTimestamp)
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        vault,
-        stream,
-        usdcTokenAccount: vaultUsdcTokenAccount,
-        systemProgram: anchor.web3.SystemProgram.programId,
-      })
-      .rpc();
-
-    await program.methods
-      .pauseStream(true)
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        stream,
-        vault,
-      })
-      .rpc();
-
-    let streamAccount = await program.account.stream.fetch(stream);
-    expect(streamAccount.paused).to.equal(true);
-
-    await program.methods
-      .pauseStream(false)
-      .accounts({
-        authority: authority.publicKey,
-        recipient: recipient.publicKey,
-        stream,
-        vault,
-      })
-      .rpc();
-
-    streamAccount = await program.account.stream.fetch(stream);
-    expect(streamAccount.paused).to.equal(false);
-  });
-
-  // ── Approver configuration tests ─────────────────────────────────────────────
 
   describe("approver management", () => {
-    const approver1 = anchor.web3.Keypair.generate();
-    const approver2 = anchor.web3.Keypair.generate();
+    const [a1, a2, a3] = [Keypair.generate(), Keypair.generate(), Keypair.generate()];
 
     it("adds approvers to the vault", async () => {
-      await program.methods
-        .addApprover(approver1.publicKey)
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      await program.methods
-        .addApprover(approver2.publicKey)
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      const v = await program.account.vault.fetch(vault);
-      expect(v.approverCount).to.equal(2);
-      expect(v.approvers[0].toBase58()).to.equal(
-        approver1.publicKey.toBase58()
-      );
-      expect(v.approvers[1].toBase58()).to.equal(
-        approver2.publicKey.toBase58()
-      );
+      await v.admin("addApprover", a1.publicKey);
+      await v.admin("addApprover", a2.publicKey);
+      expect(v.state().approverCount).to.equal(2);
     });
 
     it("rejects duplicate approver registration", async () => {
-      try {
-        await program.methods
-          .addApprover(approver1.publicKey)
-          .accounts({ authority: authority.publicKey, vault })
-          .rpc();
-        expect.fail("should have thrown");
-      } catch (err: any) {
-        expect(err.message).to.include("AlreadyAnApprover");
-      }
+      expect(await err(() => v.admin("addApprover", a1.publicKey))).to.contain("AlreadyAnApprover");
     });
 
     it("sets approval threshold", async () => {
-      await program.methods
-        .setApprovalThreshold(1) // 1-of-2
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      const v = await program.account.vault.fetch(vault);
-      expect(v.approvalThreshold).to.equal(1);
+      const before = v.state().configVersion;
+      await v.admin("setApprovalThreshold", 2);
+      expect(v.state().approvalThreshold).to.equal(2);
+      expect(v.state().configVersion).to.equal(before + 1);
     });
 
     it("rejects threshold higher than approver count", async () => {
-      try {
-        await program.methods
-          .setApprovalThreshold(5) // only 2 approvers
-          .accounts({ authority: authority.publicKey, vault })
-          .rpc();
-        expect.fail("should have thrown");
-      } catch (err: any) {
-        expect(err.message).to.include("ThresholdTooHigh");
-      }
+      expect(await err(() => v.admin("setApprovalThreshold", 3))).to.contain("ThresholdTooHigh");
+    });
+
+    it("cannot remove an approver if the threshold would become unreachable", async () => {
+      expect(await err(() => v.admin("removeApprover", a2.publicKey))).to.contain("ThresholdTooHigh");
+      await v.admin("addApprover", a3.publicKey);
+      await v.admin("removeApprover", a3.publicKey);
+      expect(v.state().approverCount).to.equal(2);
     });
   });
 
-  // ── One-time payout tests ─────────────────────────────────────────────────────
-
-  describe("one-time payouts", () => {
-    let recipient: anchor.web3.Keypair;
-    let recipientUsdcTokenAccount: anchor.web3.PublicKey;
-    let approver1: anchor.web3.Keypair;
-    let approver2: anchor.web3.Keypair;
-
-    // Counters so each sub-test gets a unique payout_id
-    let payoutIdCounter = 100;
-
-    /** Airdrop SOL to a keypair so it can sign transactions */
-    async function fundKeypair(kp: anchor.web3.Keypair, lamports = 1e9) {
-      const sig = await provider.connection.requestAirdrop(
-        kp.publicKey,
-        lamports
-      );
-      await provider.connection.confirmTransaction(sig);
-    }
+  describe("one-time payouts (approval-gated)", () => {
+    const a1 = env.newWallet();
+    const a2 = env.newWallet();
+    const stranger = env.newWallet();
+    const payee = env.newWallet();
+    let g: Awaited<ReturnType<typeof initVault>>;
+    const auth2 = env.newWallet();
 
     before(async () => {
-      // Fresh recipient keypair + token account for this suite
-      recipient = anchor.web3.Keypair.generate();
-      recipientUsdcTokenAccount = await createAssociatedTokenAccount(
-        provider.connection,
-        authority.payer,
-        usdcMint,
-        recipient.publicKey
-      );
-
-      // Reuse the same approver keypairs that are registered on the vault.
-      // The approver management tests above registered two approvers; fetch
-      // them by reading the vault state so this suite stays independent.
-      const v = await program.account.vault.fetch(vault);
-      // approver1 / approver2 correspond to vault.approvers[0] and [1].
-      // We need the signing keypairs — generate new ones and re-register
-      // fresh keypairs so this suite owns the private keys.
-      approver1 = anchor.web3.Keypair.generate();
-      approver2 = anchor.web3.Keypair.generate();
-
-      await fundKeypair(approver1);
-      await fundKeypair(approver2);
-
-      // Register the new keypairs (vault already has approvers[0/1] from the
-      // management suite; we add two more so we have indices 2 and 3).
-      await program.methods
-        .addApprover(approver1.publicKey)
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-      await program.methods
-        .addApprover(approver2.publicKey)
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      // Ensure the vault has enough funds (deposit more to cover tests)
-      await program.methods
-        .deposit(new BN(500_000_000))
-        .accounts({
-          authority: authority.publicKey,
-          vault,
-          authorityUsdcTokenAccount,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-        })
-        .rpc();
+      fund(auth2, USDC(1_000));
+      fund(payee, new BN(0));
+      g = await initVault(env, auth2, usdc);
+      await g.deposit(USDC(500), auth2);
+      await g.admin("addApprover", a1.publicKey);
+      await g.admin("addApprover", a2.publicKey);
+      await g.admin("setApprovalThreshold", 2);
+      await g.admin("setPayoutThreshold", USDC(50));
     });
-
-    // ── Test 1: payout below threshold executes immediately ─────────────────
 
     it("payout below payout_threshold executes immediately", async () => {
-      // Set payout_threshold high enough so our small amount goes through
-      await program.methods
-        .setPayoutThreshold(new BN(100_000_000)) // 100 USDC threshold
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      const payoutId = new BN(payoutIdCounter++);
-      const amount = new BN(1_000_000); // 1 USDC — well below 100 USDC
-
-      const pendingPayout = pendingPayoutPda(vault, payoutId, program.programId);
-
-      const recipientBefore = await getAccount(
-        provider.connection,
-        recipientUsdcTokenAccount
-      );
-
-      await program.methods
-        .createOneTimePayout(payoutId, amount, new BN(0))
-        .accounts({
-          authority: authority.publicKey,
-          recipient: recipient.publicKey,
-          vault,
-          pendingPayout,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          recipientUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-          systemProgram: anchor.web3.SystemProgram.programId,
-        })
-        .rpc();
-
-      const recipientAfter = await getAccount(
-        provider.connection,
-        recipientUsdcTokenAccount
-      );
-
-      // Funds should have arrived immediately
-      expect(
-        Number(recipientAfter.amount) - Number(recipientBefore.amount)
-      ).to.equal(amount.toNumber());
-
-      // PendingPayout account should be marked executed
-      const payoutAccount = await program.account.pendingPayout.fetch(
-        pendingPayout
-      );
-      expect(payoutAccount.executed).to.equal(true);
-      expect(payoutAccount.amount.toNumber()).to.equal(amount.toNumber());
+      await g.payout(10, payee.publicKey, USDC(20));
+      expect(env.tokenBalance(env.ata(usdc, payee.publicKey))).to.equal(20_000_000n);
     });
 
-    // ── Test 2: payout above threshold requires approvals ──────────────────
-
-    it("payout above payout_threshold requires approvals before transfer", async () => {
-      // Ensure threshold requires 1 approval from our newly added approvers
-      // Vault now has 4 approvers (2 from mgmt suite + 2 from before())
-      await program.methods
-        .setApprovalThreshold(1)
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      const payoutId = new BN(payoutIdCounter++);
-      const amount = new BN(200_000_000); // 200 USDC — above 100 USDC threshold
-
-      const pendingPayout = pendingPayoutPda(vault, payoutId, program.programId);
-
-      const recipientBefore = await getAccount(
-        provider.connection,
-        recipientUsdcTokenAccount
-      );
-      const vaultBefore = await program.account.vault.fetch(vault);
-
-      // Create the payout (deferred — no immediate transfer)
-      await program.methods
-        .createOneTimePayout(payoutId, amount, new BN(0))
-        .accounts({
-          authority: authority.publicKey,
-          recipient: recipient.publicKey,
-          vault,
-          pendingPayout,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          recipientUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-          systemProgram: anchor.web3.SystemProgram.programId,
-        })
-        .rpc();
-
-      // Funds must NOT have moved yet
-      const recipientMid = await getAccount(
-        provider.connection,
-        recipientUsdcTokenAccount
-      );
-      expect(Number(recipientMid.amount)).to.equal(
-        Number(recipientBefore.amount),
-        "no transfer should happen before approval"
-      );
-
-      // Funds should be reserved in total_allocated
-      const vaultMid = await program.account.vault.fetch(vault);
-      expect(vaultMid.totalAllocated.toNumber()).to.equal(
-        vaultBefore.totalAllocated.toNumber() + amount.toNumber()
-      );
-
-      // PendingPayout is pending, not executed
-      let payoutAccount = await program.account.pendingPayout.fetch(
-        pendingPayout
-      );
-      expect(payoutAccount.executed).to.equal(false);
-      expect(payoutAccount.approvedMask).to.equal(0);
-
-      // approver1 approves → threshold reached → auto-executes (1-of-4 needed)
-      // approver1 was the 3rd approver added (index 2 in the vault)
-      await program.methods
-        .approvePayout()
-        .accounts({
-          approver: approver1.publicKey,
-          vault,
-          pendingPayout,
-          recipient: recipient.publicKey,
-          recipientUsdcTokenAccount,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-        })
-        .signers([approver1])
-        .rpc();
-
-      // Funds should now have arrived
-      const recipientAfter = await getAccount(
-        provider.connection,
-        recipientUsdcTokenAccount
-      );
-      expect(
-        Number(recipientAfter.amount) - Number(recipientBefore.amount)
-      ).to.equal(amount.toNumber());
-
-      // PendingPayout is now executed
-      payoutAccount = await program.account.pendingPayout.fetch(pendingPayout);
-      expect(payoutAccount.executed).to.equal(true);
-
-      // total_allocated should be back down
-      const vaultAfter = await program.account.vault.fetch(vault);
-      expect(vaultAfter.totalAllocated.toNumber()).to.equal(
-        vaultBefore.totalAllocated.toNumber()
-      );
+    it("streams above the unilateral limit are refused once governance is on", async () => {
+      const s = env.now() + 5;
+      expect(await err(() => g.createStream(payee.publicKey, new BN(1_000_000), s, s + 100))).to.contain("ExceedsUnilateralLimit");
     });
 
-    // ── Test 3: cannot execute with insufficient approvals ─────────────────
+    it("payout above payout_threshold reserves funds and waits for approvals", async () => {
+      await g.payout(11, payee.publicKey, USDC(200));
+      expect(env.tokenBalance(env.ata(usdc, payee.publicKey))).to.equal(20_000_000n);
+      expect(g.state().reserved.toString()).to.equal(USDC(200).toString());
+    });
 
     it("execute_pending_payout fails with insufficient approvals", async () => {
-      // Raise threshold to 2-of-4 approvers
-      await program.methods
-        .setApprovalThreshold(2)
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      const payoutId = new BN(payoutIdCounter++);
-      const amount = new BN(200_000_000); // above payout_threshold
-
-      const pendingPayout = pendingPayoutPda(vault, payoutId, program.programId);
-
-      // Create deferred payout
-      await program.methods
-        .createOneTimePayout(payoutId, amount, new BN(0))
-        .accounts({
-          authority: authority.publicKey,
-          recipient: recipient.publicKey,
-          vault,
-          pendingPayout,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          recipientUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-          systemProgram: anchor.web3.SystemProgram.programId,
-        })
-        .rpc();
-
-      // Only approver1 approves (1 of 2 required) — should NOT auto-execute
-      await program.methods
-        .approvePayout()
-        .accounts({
-          approver: approver1.publicKey,
-          vault,
-          pendingPayout,
-          recipient: recipient.publicKey,
-          recipientUsdcTokenAccount,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-        })
-        .signers([approver1])
-        .rpc();
-
-      // Payout must still be pending
-      const payoutAccount = await program.account.pendingPayout.fetch(
-        pendingPayout
-      );
-      expect(payoutAccount.executed).to.equal(false);
-
-      // Attempting manual execution without enough approvals must fail
-      try {
-        await program.methods
-          .executePendingPayout()
-          .accounts({
-            executor: authority.publicKey,
-            vault,
-            pendingPayout,
-            recipient: recipient.publicKey,
-            recipientUsdcTokenAccount,
-            usdcTokenAccount: vaultUsdcTokenAccount,
-            tokenProgram: TOKEN_PROGRAM_ID,
-          })
-          .rpc();
-        expect.fail("should have thrown InsufficientApprovals");
-      } catch (err: any) {
-        expect(err.message).to.include("InsufficientApprovals");
-      }
+      await g.approve(a1, 11, payee.publicKey);
+      expect(await err(() => g.execute(stranger, 11, payee.publicKey))).to.contain("InsufficientApprovals");
     });
-
-    // ── Test 4: execute_pending_payout succeeds once threshold met ──────────
-
-    it("execute_pending_payout succeeds after all required approvals collected", async () => {
-      // Reuse the payout from the previous test (still pending after 1/2 approval)
-      // Find the payout_id — it's payoutIdCounter - 1 (last created)
-      const payoutId = new BN(payoutIdCounter - 1);
-      const pendingPayout = pendingPayoutPda(vault, payoutId, program.programId);
-
-      const recipientBefore = await getAccount(
-        provider.connection,
-        recipientUsdcTokenAccount
-      );
-
-      // approver2 adds their approval → 2/2 required
-      await program.methods
-        .approvePayout()
-        .accounts({
-          approver: approver2.publicKey,
-          vault,
-          pendingPayout,
-          recipient: recipient.publicKey,
-          recipientUsdcTokenAccount,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-        })
-        .signers([approver2])
-        .rpc();
-
-      // Auto-execution should have kicked in; funds should have moved
-      const recipientAfter = await getAccount(
-        provider.connection,
-        recipientUsdcTokenAccount
-      );
-      expect(Number(recipientAfter.amount)).to.be.greaterThan(
-        Number(recipientBefore.amount)
-      );
-
-      const payoutAccount = await program.account.pendingPayout.fetch(
-        pendingPayout
-      );
-      expect(payoutAccount.executed).to.equal(true);
-    });
-
-    // ── Test 5: duplicate approval is rejected ────────────────────────────
 
     it("approve_payout rejects duplicate approval from same approver", async () => {
-      // Reset threshold to 2 and create a fresh payout
-      await program.methods
-        .setApprovalThreshold(2)
-        .accounts({ authority: authority.publicKey, vault })
-        .rpc();
-
-      const payoutId = new BN(payoutIdCounter++);
-      const amount = new BN(200_000_000);
-      const pendingPayout = pendingPayoutPda(vault, payoutId, program.programId);
-
-      await program.methods
-        .createOneTimePayout(payoutId, amount, new BN(0))
-        .accounts({
-          authority: authority.publicKey,
-          recipient: recipient.publicKey,
-          vault,
-          pendingPayout,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          recipientUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-          systemProgram: anchor.web3.SystemProgram.programId,
-        })
-        .rpc();
-
-      // First approval succeeds
-      await program.methods
-        .approvePayout()
-        .accounts({
-          approver: approver1.publicKey,
-          vault,
-          pendingPayout,
-          recipient: recipient.publicKey,
-          recipientUsdcTokenAccount,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-        })
-        .signers([approver1])
-        .rpc();
-
-      // Second attempt by the same approver must fail
-      try {
-        await program.methods
-          .approvePayout()
-          .accounts({
-            approver: approver1.publicKey,
-            vault,
-            pendingPayout,
-            recipient: recipient.publicKey,
-            recipientUsdcTokenAccount,
-            usdcTokenAccount: vaultUsdcTokenAccount,
-            tokenProgram: TOKEN_PROGRAM_ID,
-          })
-          .signers([approver1])
-          .rpc();
-        expect.fail("should have thrown AlreadyApproved");
-      } catch (err: any) {
-        expect(err.message).to.include("AlreadyApproved");
-      }
+      expect(await err(() => g.approve(a1, 11, payee.publicKey))).to.contain("AlreadyApproved");
     });
 
-    // ── Test 6: non-approver cannot approve ──────────────────────────────
-
     it("approve_payout rejects a signer who is not a registered approver", async () => {
-      const payoutId = new BN(payoutIdCounter++);
-      const amount = new BN(200_000_000);
-      const pendingPayout = pendingPayoutPda(vault, payoutId, program.programId);
+      expect(await err(() => g.approve(stranger, 11, payee.publicKey))).to.contain("NotAnApprover");
+    });
 
-      await program.methods
-        .createOneTimePayout(payoutId, amount, new BN(0))
-        .accounts({
-          authority: authority.publicKey,
-          recipient: recipient.publicKey,
-          vault,
-          pendingPayout,
-          usdcTokenAccount: vaultUsdcTokenAccount,
-          recipientUsdcTokenAccount,
-          tokenProgram: TOKEN_PROGRAM_ID,
-          systemProgram: anchor.web3.SystemProgram.programId,
-        })
-        .rpc();
+    it("final approval executes and releases the reservation", async () => {
+      await g.approve(a2, 11, payee.publicKey);
+      expect(env.tokenBalance(env.ata(usdc, payee.publicKey))).to.equal(220_000_000n);
+      expect(g.state().reserved.toNumber()).to.equal(0);
+      expect(await err(() => g.execute(stranger, 11, payee.publicKey))).to.contain("PayoutAlreadyExecuted");
+    });
 
-      const stranger = anchor.web3.Keypair.generate();
-      const sig = await provider.connection.requestAirdrop(
-        stranger.publicKey,
-        1e9
-      );
-      await provider.connection.confirmTransaction(sig);
+    it("future execute_after: approvals are kept, execution waits (READINESS #4)", async () => {
+      const at = env.now() + 1000;
+      await g.payout(12, payee.publicKey, USDC(100), at);
+      await g.approve(a1, 12, payee.publicKey);
+      await g.approve(a2, 12, payee.publicKey); // reaches threshold, must NOT roll back
+      expect(env.fetch("pendingPayout", payoutPda(g.vault, 12)).approvedMask).to.equal(3);
+      expect(await err(() => g.execute(stranger, 12, payee.publicKey))).to.contain("PayoutNotReady");
+      env.setTime(at);
+      await g.execute(stranger, 12, payee.publicKey);
+      expect(env.fetch("pendingPayout", payoutPda(g.vault, 12)).executed).to.equal(true);
+    });
 
-      try {
-        await program.methods
-          .approvePayout()
-          .accounts({
-            approver: stranger.publicKey,
-            vault,
-            pendingPayout,
-            recipient: recipient.publicKey,
-            recipientUsdcTokenAccount,
-            usdcTokenAccount: vaultUsdcTokenAccount,
-            tokenProgram: TOKEN_PROGRAM_ID,
-          })
-          .signers([stranger])
-          .rpc();
-        expect.fail("should have thrown NotAnApprover");
-      } catch (err: any) {
-        expect(err.message).to.include("NotAnApprover");
-      }
+    it("small payout with a future date is time-locked, not paid early", async () => {
+      const at = env.now() + 500;
+      const before = env.tokenBalance(env.ata(usdc, payee.publicKey));
+      await g.payout(13, payee.publicKey, USDC(10), at);
+      expect(env.tokenBalance(env.ata(usdc, payee.publicKey))).to.equal(before);
+      expect(await err(() => g.execute(stranger, 13, payee.publicKey))).to.contain("PayoutNotReady");
+      env.setTime(at);
+      await g.execute(stranger, 13, payee.publicKey);
+      expect(env.tokenBalance(env.ata(usdc, payee.publicKey)) - before).to.equal(10_000_000n);
+    });
+
+    it("config changes invalidate pending approvals; authority can cancel to release funds", async () => {
+      await g.payout(14, payee.publicKey, USDC(100));
+      await g.approve(a1, 14, payee.publicKey);
+      await g.admin("setApprovalThreshold", 1);
+      expect(await err(() => g.approve(a2, 14, payee.publicKey))).to.contain("StaleConfiguration");
+      await g.cancelPayout(14);
+      expect(g.state().reserved.toNumber()).to.equal(0);
+    });
+
+    it("ledger reconciles with the real token balance", () => {
+      const s = g.state();
+      const ledger = BigInt(s.totalDeposited.toString()) - BigInt(s.totalWithdrawn.toString());
+      expect(ledger).to.equal(g.balance());
     });
   });
 });

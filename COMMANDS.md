@@ -1,55 +1,69 @@
-# Flowdren — when to run which commands
+# Flowdren: commands
 
-Run everything from the **repo root**: `D:\Web3-PrJKts\flowdren`  
-(Not from `programs/` or `programs/flowdren/`.)
+Run everything from the **repo root**. This is an Anchor program, not a Rust binary, so do **not** use `cargo run`.
 
-This is an **Anchor program**, not a Rust binary. Do **not** use `cargo run`.
-
----
-
-## Day-to-day (most of the time)
+## Day to day
 
 | When | Command |
-|------|---------|
-| Build the on-chain program only | `anchor build` |
-| Build + start local validator + run tests | `anchor test` |
-| Same as above (npm) | `npm test` |
-| Install/update JS test deps | `npm install` |
+|---|---|
+| Install JS dependencies | `npm install` and `npm --prefix web install` |
+| Build the program (sbpf v0), the IDL and the TS types, and copy the IDL into `web/` | `npm run build` |
+| Run the protocol tests (LiteSVM, real PREDICT bytecode, no validator) | `npm run test:protocol` |
+| Build and test | `npm test` |
+| Run the web app | `npm --prefix web run dev` |
+| Production-build the web app | `npm --prefix web run build` |
+| Refresh the PREDICT bytecode fixtures from devnet | `npm run fixtures:dump` |
+| Run the full journey on devnet (program must be deployed) | `npm run devnet:e2e` |
 
-```powershell
-cd D:\Web3-PrJKts\flowdren
-npm install          # once, or after package.json changes
-anchor build         # compile the program
-anchor test          # full local test run
+## First time / new machine (macOS or Linux)
+
+```bash
+# Solana CLI (Agave)
+sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+
+# Anchor 0.31.1: prebuilt binaries exist for macOS (arm64, x64), Linux x64 and Windows
+curl -L -o ~/.local/bin/anchor \
+  https://github.com/coral-xyz/anchor/releases/download/v0.31.1/anchor-0.31.1-aarch64-apple-darwin
+chmod +x ~/.local/bin/anchor
+# (or: cargo install --git https://github.com/coral-xyz/anchor --tag v0.31.1 avm && avm install 0.31.1)
+
+solana --version && anchor --version && node --version
+npm install && npm run build && npm run test:protocol
 ```
 
----
+## Devnet
 
-## First-time / new machine
-
-1. Install **Rust**, **Solana CLI** (Agave), **Anchor** (`avm` / `anchor-cli` **0.31.1**), **Node.js**.
-2. Confirm versions:
-
-```powershell
-solana --version      # e.g. 2.2.x
-anchor --version      # 0.31.1
-node --version
-rustc --version
+```bash
+solana-keygen new -o ~/.config/solana/id.json     # only if you have no keypair
+solana config set -u devnet
+solana airdrop 2                                  # rate-limited; or use https://faucet.solana.com
+anchor keys sync && npm run build                 # only when adopting a NEW program ID
+solana program deploy -u devnet target/deploy/flowdren.so --program-id target/deploy/flowdren-keypair.json
+npm run devnet:e2e
 ```
 
-3. Then from repo root:
+## Troubleshooting
 
-```powershell
-npm install
-anchor build
-anchor test
-```
+### `Failed to add program: invalid account data` in tests, or deploy rejected
 
----
+`cargo-build-sbf` from Agave 4.x targets **sbpf v3** by default. LiteSVM 0.8 and the deployed PREDICT program both use v0. `npm run build` passes `--arch v0`. A plain `anchor build` does not, so use the npm script. To check the output, look at `e_flags` in `target/deploy/flowdren.so`: it should be 0.
 
-## If `anchor build` / `anchor test` fails
+### `Cannot find module …/tests/helpers` (Node 22.18+ / 26)
 
-### A. “Solana toolchain is corrupted”
+Node now strips TypeScript natively, which bypasses ts-node. The npm scripts set `NODE_OPTIONS=--no-experimental-strip-types`. Use them instead of calling `ts-mocha` directly.
+
+### `cargo` hangs with no CPU use
+
+Another cargo process, such as an interrupted `avm` or `cargo install`, is holding the package-cache lock. Find it with `ps aux | grep cargo`, stop it, and retry. The Anchor prebuilt binary above avoids the long `avm` compile entirely.
+
+### `feature edition2024 is required`
+
+`.cargo/config.toml` sets the MSRV-aware resolver. If it comes back after a blind `cargo update`, pin the crate named in the error to its previous version: `cargo update -p <crate> --precise <ver>`.
+
+### Windows: `anchor build` fails
+
+#### A. “Solana toolchain is corrupted”
 
 `--force-tools-install` alone often **reuses** a broken cache. Wipe, then reinstall.
 
@@ -86,7 +100,7 @@ anchor build
 
 Need ~3 GB free on `C:` for download + extract.
 
-### B. `feature edition2024 is required`
+#### B. `feature edition2024 is required`
 
 Solana’s bundled Cargo is **1.84** and cannot parse some newer crates. This repo already has:
 
@@ -104,30 +118,18 @@ cargo update -p indexmap --precise 2.11.4
 anchor build
 ```
 
-### C. `cargo run` → “a bin target must be available”
+#### C. `cargo run` → “a bin target must be available”
 
 Wrong command. Use `anchor build` / `anchor test` from the **repo root**.
-
----
-
-## Optional / lower-level commands
-
-| When | Command |
-|------|---------|
-| Build BPF/SBF without Anchor wrapper | `cargo-build-sbf` |
-| Force platform-tools reinstall (only after wiping bad cache) | `cargo-build-sbf --force-tools-install` |
-| Check Solana keypair exists | `solana-keygen new` (if missing `~/.config/solana/id.json`) |
-| Local cluster only (no tests) | `solana-test-validator` |
 
 ---
 
 ## Quick decision tree
 
 ```
-Need to compile the program?     →  anchor build
-Need to run tests?               →  anchor test
-Changed package.json?            →  npm install
-Toolchain corrupted?             →  wipe cache + manual install (section A)
-edition2024 error?               →  re-pin crates (section B)
-Tried cargo run?                 →  stop; use anchor instead
+Compile the program?      → npm run build
+Run the tests?            → npm run test:protocol
+Changed the program?      → npm run build   (also refreshes web/lib/idl)
+"invalid account data"?   → you built sbpf v3; use npm run build
+Tried cargo run?          → stop; use the npm scripts
 ```
