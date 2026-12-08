@@ -7,6 +7,8 @@
     "test": "npm run build && npm run test:protocol",
     "test:protocol": "NODE_OPTIONS=--no-experimental-strip-types ts-mocha -p ./tsconfig.json -t 1000000 tests/flowdren.ts tests/trading.ts",
     "fixtures:dump": "solana program dump -u devnet GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y tests/fixtures/pm_amm.so && solana program dump -u devnet metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s tests/fixtures/mpl_token_metadata.so && shasum -a 256 tests/fixtures/*.so",
+    "build:deploy": "anchor build --no-idl -- --arch v3",
+    "deploy:devnet": "npm run build:deploy && solana program deploy -u devnet target/deploy/flowdren.so --program-id target/deploy/flowdren-keypair.json && npm run build",
     "devnet:e2e": "NODE_OPTIONS=--no-experimental-strip-types ts-node -P ./tsconfig.json scripts/devnet-e2e.ts",
     "idl:sync": "cp target/idl/flowdren.json web/lib/idl/flowdren.json && cp target/types/flowdren.ts web/lib/idl/flowdren-types.ts && cp tests/fixtures/pm_amm.json web/lib/idl/pm_amm.json"
   },
