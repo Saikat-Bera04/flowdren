@@ -1,42 +1,38 @@
-# Flowdren readiness review — 17 November 2026
+# Flowdren readiness: 8 December 2026
 
-Scope: current local repository, including the pre-existing untracked api/ directory. This is a source review and attempted verification, not a security audit or proof of deployment.
+This supersedes the review dated 17 November 2026. Each earlier blocker is listed with its resolution and the test that covers it.
 
-## Current state
+## Earlier blockers
 
-Flowdren is an Anchor treasury/payroll prototype. Implemented instructions cover vault creation, token deposits, payment streams, withdrawals, pause/cancel, immediate payouts, approver configuration, and approval-gated payouts. There are 17 TypeScript integration test cases. Their presence does not establish that they pass.
+| # | Finding (17 Nov) | Resolution | Regression test (`tests/flowdren.ts`) |
+|---|---|---|---|
+| 1 | Payout accounting could overcommit funds | There is now one model: `reserved` is checked against the **real** token balance (`available = balance − reserved`). Paid-out funds leave the balance, so they can never be reserved again. | "cannot reserve more than the real unreserved balance" |
+| 2 | Open-ended streams had no funding cap | Streams must have an end time. The full budget is reserved at creation and released as it is withdrawn or cancelled. | "creates a bounded stream and reserves its full budget" |
+| 3 | Cancellation destroyed unpaid entitlement | `cancel_stream` pays out everything vested but not withdrawn, even while the stream is paused, then releases the rest | "cancel pays vested-but-unwithdrawn funds…" |
+| 4 | Scheduling was inconsistent | Immediate payouts honour `execute_after`. Approvals are recorded even when execution is not ready, and `execute_pending_payout` runs later. | "future execute_after: approvals are kept…", "small payout with a future date is time-locked" |
+| 5 | Pause semantics were undefined | Pause is now documented as a **withdrawal freeze**: vesting continues and cancellation still pays out what was earned | "pause freezes withdrawals…" |
+| — | Approval settings could change under existing payouts | `config_version` snapshot. Stale approvals are rejected, and the authority can cancel the payout to release its funds. | "config changes invalidate pending approvals…" |
+| — | The authority could pay anything without approval (`payout_threshold` defaulted to `u64::MAX`) | The default is now 0. Once a threshold is set, streams and payouts above the authority's limit need approvals. | "streams above the unilateral limit are refused…" |
 
-There is no frontend, wallet connection flow, deployment automation, CI, or submission README in this checkout. Anchor is configured for localnet only. No live deployment was verified. The API contains helper modules but lacks its declared src/main.rs entry point and HTTP routing. Its instructions module imports spl_token without a declared direct dependency.
+The prediction-market features have their own suite (`tests/trading.ts`, 30 tests). See PREDICT_INTEGRATION_AUDIT.md §7.
 
-## Blocking correctness findings
+## Verification performed
 
-1. **Payout accounting can overcommit funds.** create_stream and create_one_time_payout use total_deposited - total_allocated. Immediate payouts increase total_withdrawn but do not reduce that availability; deferred execution releases allocation without reducing deposits. Example: deposit 100, pay 60 immediately, then reserve a 100-token stream: the reservation can pass with only 40 tokens left. Define consistent accounting for remaining reservations versus historical withdrawals and test mixed operations.
-2. **Open-ended streams have no stored funding cap.** Creation reserves the then-unallocated balance, but subsequent vesting grows without that bound. Such a stream can consume later deposits or funds intended for other streams. Store and enforce a per-stream budget, or omit open-ended streams from the MVP.
-3. **Cancellation destroys unpaid recipient entitlement.** CancelStream closes the stream account, while cancel_stream transfers no vested-but-unwithdrawn amount and retains that vested allocation for bounded streams. Settle owed funds or preserve a claimable terminal account. The current test only checks that allocation decreases.
-4. **Scheduling is inconsistent.** Immediate payouts ignore a future execute_after. For approval-gated payouts, reaching the threshold before execute_after errors and rolls back the final approval. Separate approval recording from execution readiness and test both paths.
-5. **Pause semantics need a decision.** Pause only blocks withdrawal; vesting continues because start time is unchanged. Document this as a withdrawal freeze or implement actual accrual pause.
+| Check | Result |
+|---|---|
+| `cargo check -p flowdren` | passes |
+| `npm run build` (Anchor 0.31.1, sbpf v0, IDL) | passes; `flowdren.so` is 568 KB |
+| `npm run test:protocol` (LiteSVM with real PREDICT bytecode) | **55 passing** |
+| Mutation: removing the approval checks in `execute_trade` | 7 tests fail as expected; checks restored |
+| `npm --prefix web run build` (Next.js, includes TypeScript) | passes; 10 routes |
+| Frontend market data against live devnet | 1,723 open mUSDC markets loaded and rendered |
+| Devnet deployment and `scripts/devnet-e2e.ts` | **not run**: no devnet SOL (faucets rate-limited and capped) |
 
-Additional gaps: stream PDA permits only one active stream per vault/recipient; approval settings are mutable for existing payouts; account fetchers skip discriminators without validating account owner/type. Decide intended policy and add negative authorization, invalid-account, boundary-time, and accounting tests.
+## Remaining work and known limits
 
-## Verification
-
-- TypeScript check (`node_modules\\.bin\\tsc.cmd --noEmit`): failed because @types/chai and @types/mocha are missing.
-- API check (`cargo check --manifest-path api/Cargo.toml`): failed because api is beneath the workspace but is neither a member nor excluded. Missing main.rs remains an additional source-level blocker.
-- `anchor test`: attempted; no result obtained during review. Do not treat existing target/ or test-ledger/ directories as evidence of passing tests.
-
-## Focused plan for November 27
-
-- Nov 17–19: resolve accounting/cancellation/scheduling, choose bounded streams for MVP, add regression tests, restore reproducible build/test tooling.
-- Nov 20–23: wallet-signed web app: connect, initialize vault, deposit test tokens, create bounded stream, recipient withdrawal, approval queue and execution. Direct Anchor client calls can avoid making the incomplete API a demo dependency.
-- Nov 24–25: devnet deployment and test-mint setup; demonstrate the complete journey with separate authority, recipient, and approver wallets. Verify balances and transaction links.
-- Nov 26–27: clean-install verification, README, architecture explanation, screenshots, hosted demo, short demo video, and submission narrative. Leave time for failures.
-
-This is an aggressive MVP plan, not a promise of production readiness. Production use requires deeper invariant/security review, operational monitoring and deployment/key-management procedures beyond this demo scope.
-
-Acceptance gate: a new reviewer can set up the repo, run passing checks, open the demo, and complete the funded-vault-to-recipient journey with verifiable transactions. No real customer funds for the demo.
-
-## Hackathon candidate
-
-Official Dev3pack page confirms a worldwide hybrid student Solana hackathon on **November 27–29, 2026** (November 27 is the start, not the advertised end). Application links are available at https://hack.dev3pack.xyz/ . FAQ: https://hack.dev3pack.xyz/faq . Checked November 17.
-
-Student/team eligibility, acceptance of pre-existing work, exact submission cutoff/timezone, and required artifacts remain unverified: retrieved FAQ text exposed questions but not answers. Confirm these before treating Flowdren as eligible. No application or submission was made.
+- **Devnet deployment and the live end-to-end run** are blocked on SOL. The steps are in README.md.
+- **Program ID.** `D83V15P2…` was never deployed and its keypair is not in this checkout. Restore it, or adopt a new ID with `anchor keys sync`.
+- **Frontend transactions** are type-checked against the generated IDL types: `accountsStrict` requires every account. The browser has only exercised the read paths. No wallet-signed transaction has been sent from the UI, because there is no deployed program to send to.
+- **Not a security audit.** These are an engineer's tests and source review. Before real funds: an external audit, the authority behind a multisig, and monitoring.
+- **One stream per vault/recipient pair** (PDA seeds). This is unchanged.
+- **Approver cap** of 5, so payout bitmasks fit a `u8`.

@@ -1,14 +1,23 @@
 {
   "name": "flowdren",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "scripts": {
-    "test": "anchor test"
+    "build": "anchor build --no-idl -- --arch v0 && anchor idl build -p flowdren -o target/idl/flowdren.json -t target/types/flowdren.ts && npm run idl:sync",
+    "test": "npm run build && npm run test:protocol",
+    "test:protocol": "NODE_OPTIONS=--no-experimental-strip-types ts-mocha -p ./tsconfig.json -t 1000000 tests/flowdren.ts tests/trading.ts",
+    "fixtures:dump": "solana program dump -u devnet GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y tests/fixtures/pm_amm.so && solana program dump -u devnet metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s tests/fixtures/mpl_token_metadata.so && shasum -a 256 tests/fixtures/*.so",
+    "devnet:e2e": "NODE_OPTIONS=--no-experimental-strip-types ts-node -P ./tsconfig.json scripts/devnet-e2e.ts",
+    "idl:sync": "cp target/idl/flowdren.json web/lib/idl/flowdren.json && cp target/types/flowdren.ts web/lib/idl/flowdren-types.ts && cp tests/fixtures/pm_amm.json web/lib/idl/pm_amm.json"
   },
   "devDependencies": {
     "@coral-xyz/anchor": "^0.31.1",
     "@solana/spl-token": "^0.4.9",
+    "@types/bn.js": "^5.2.0",
+    "@types/chai": "^4.3.20",
+    "@types/mocha": "^10.0.10",
     "chai": "^4.5.0",
+    "litesvm": "^0.8.0",
     "ts-mocha": "^10.0.0",
     "typescript": "^5.5.4"
   },

@@ -1,3 +1,14 @@
-import type {Metadata} from 'next';
-export const metadata:Metadata={title:'Flowdren - Let money move.',description:'Programmable treasury payments on Solana. Explore the Flowdren prototype.'};
-export default function Layout({children}:{children:React.ReactNode}){return <html lang="en"><body>{children}</body></html>}
+import type { Metadata } from "next";
+
+export const metadata: Metadata = {
+  title: "Flowdren · Govern the capital. Trade the outcomes.",
+  description: "Programmable treasury governance for Solana prediction markets. On-chain proposals, multi-approver execution through PREDICT, verifiable accounting.",
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body>{children}</body>
+    </html>
+  );
+}
