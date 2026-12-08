@@ -32,5 +32,8 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "typescript": "^5.9.0"
+  },
+  "optionalDependencies": {
+    "utf-8-validate": "5.0.10"
   }
 }
