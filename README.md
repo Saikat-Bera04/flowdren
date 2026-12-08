@@ -98,7 +98,13 @@ The app has eight pages: Overview, Treasury, Prediction Markets, Trade Proposals
 
 There is no demo mode and no simulated state. Each transaction shows its progress: checking, awaiting signature, submitted, confirming, then confirmed or failed, with an explorer link. Success is shown only after confirmation.
 
-Wallets are discovered through the Wallet Standard, so Phantom, Solflare and Backpack work with no extra code.
+Wallets are discovered through the Wallet Standard, so Phantom, Solflare and Backpack work with no extra code. Explicit Phantom and Solflare adapters are also registered as a fallback for older extension builds.
+
+### Hosted frontend (Vercel)
+
+The Next.js app lives in `web/`. Set the Vercel project's **Root Directory** to `web` and use the Node.js version pinned in `.nvmrc`. [`web/vercel.json`](web/vercel.json) pins the Next.js framework preset.
+
+Set `NEXT_PUBLIC_SOLANA_CLUSTER`, `NEXT_PUBLIC_RPC_URL` and (once deployed) `NEXT_PUBLIC_FLOWDREN_PROGRAM_ID` in the project's environment variables. The build fails on any TypeScript error, so run `npm --prefix web run typecheck` before pushing. CI runs the same web build plus `cargo check` on every push and pull request.
 
 ## Deploying to devnet
 
