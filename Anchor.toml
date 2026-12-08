@@ -8,6 +8,9 @@ skip-lint = false
 [programs.localnet]
 flowdren = "D83V15P2gLAH12ESvRav9oxceCBckPM6ThQMY8C1YQFr"
 
+[programs.devnet]
+flowdren = "D83V15P2gLAH12ESvRav9oxceCBckPM6ThQMY8C1YQFr"
+
 [registry]
 url = "https://api.apr.dev"
 
